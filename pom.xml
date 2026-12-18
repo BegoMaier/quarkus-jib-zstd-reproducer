@@ -118,5 +118,24 @@
                 <quarkus.native.enabled>true</quarkus.native.enabled>
             </properties>
         </profile>
+        <profile>
+            <!-- the workaround: zstd-jni on the classpath of the Quarkus Maven plugin (not of the application) -->
+            <id>zstd-jni</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>${quarkus.platform.group-id}</groupId>
+                        <artifactId>quarkus-maven-plugin</artifactId>
+                        <dependencies>
+                            <dependency>
+                                <groupId>com.github.luben</groupId>
+                                <artifactId>zstd-jni</artifactId>
+                                <version>1.6.0-1</version>
+                            </dependency>
+                        </dependencies>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 </project>

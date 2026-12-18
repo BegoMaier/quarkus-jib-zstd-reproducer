@@ -1,66 +1,81 @@
-# quarkus-jib-zstd-reproducer
+# Reproducer: Quarkus Jib image build fails on a base image with zstd layers
 
-This project uses Quarkus, the Supersonic Subatomic Java Framework.
+Building a container image with `quarkus-container-image-jib` into the local Docker/Podman daemon fails when the
+base image has zstd compressed layers (`application/vnd.oci.image.layer.v1.tar+zstd`), unless the JNI library
+`com.github.luben:zstd-jni` is added to the Quarkus Maven plugin by hand.
 
-If you want to learn more about Quarkus, please visit its website: <https://quarkus.io/>.
-
-## Running the application in dev mode
-
-You can run your application in dev mode that enables live coding using:
-
-```shell script
-./mvnw quarkus:dev
+```
+[ERROR] Build step io.quarkus.container.image.jib.deployment.JibProcessor#buildFromJar threw an exception:
+        java.lang.RuntimeException: Unable to create container image
+Caused by: org.apache.commons.compress.compressors.CompressorException: Zstandard compression is not available.
+        In addition to Apache Commons Compress you need the Zstd JNI library - see https://github.com/luben/zstd-jni
 ```
 
-> **_NOTE:_**  Quarkus now ships with a Dev UI, which is available in dev mode only at <http://localhost:8080/q/dev/>.
+## GitHub Actions
 
-## Packaging and running the application
+The workflow `reproduce` runs the same build three times, see the Actions tab:
 
-The application can be packaged using:
+| Job | Base image layers | Expected |
+| --- | --- | --- |
+| gzip base image | gzip | passes |
+| zstd base image | zstd | **fails** with the error above: the reported problem |
+| zstd base image with zstd-jni | zstd | passes: the workaround |
 
-```shell script
-./mvnw package
+## How the project was made
+
+```shell
+mvn io.quarkus.platform:quarkus-maven-plugin:4.0.2:create \
+    -DprojectGroupId=org.acme -DprojectArtifactId=quarkus-jib-zstd-reproducer -Dextensions=rest
+./mvnw quarkus:add-extension -Dextensions='quarkus-container-image-jib'
 ```
 
-It produces the `quarkus-run.jar` file in the `target/quarkus-app/` directory.
-Be aware that it’s not an _über-jar_ as the dependencies are copied into the `target/quarkus-app/lib/` directory.
+The second command is from the [container image guide](https://quarkus.io/guides/container-image#jib). The first
+commit is this generated project; the second commit adds only:
 
-The application is now runnable using `java -jar target/quarkus-app/quarkus-run.jar`.
+| File | Change |
+| --- | --- |
+| `base-image/Dockerfile` | the base image: the official `eclipse-temurin:25-jre-alpine`, unchanged |
+| `src/main/resources/application.properties` | base image `localhost:5000/jre:zstd`, an empty Jib base layer cache for every clean build, a random test port |
+| `GreetingResource`, `GreetingResourceIT` | endpoint `/hello/os` and an integration test that expects `alpine`: true only inside the container built from the base image |
+| `pom.xml` | profile `zstd-jni` with the workaround |
+| `.github/workflows/reproduce.yml` | runs the three builds |
 
-If you want to build an _über-jar_, execute the following command:
+## Base image
 
-```shell script
-./mvnw package -Dquarkus.package.jar.type=uber-jar
+Public Java base images that can be pulled without an account have gzip layers. Images with zstd layers exist
+(for example Docker Hardened Images such as `dhi.io/eclipse-temurin`, which is where this problem was found), but
+need a login. So the reproducer pushes the official Temurin image to a local registry, once per compression. The
+content is the same, only the layer compression differs.
+
+```shell
+docker run -d --name registry -p 5000:5000 registry:2
+docker buildx create --name zstd --driver docker-container --driver-opt network=host
+
+for compression in gzip zstd; do
+  docker buildx build base-image --builder zstd --provenance=false \
+    --output type=image,name=localhost:5000/jre:${compression},push=true,compression=${compression},force-compression=true,oci-mediatypes=true,registry.insecure=true
+done
 ```
 
-The application, packaged as an _über-jar_, is now runnable using `java -jar target/*-runner.jar`.
+## Reproduce locally
 
-## Creating a native executable
+Needs Java 25, a running Docker and the two base images from above.
 
-You can create a native executable using:
+```shell
+# works: gzip layers
+./mvnw clean verify -DskipITs=false -Dquarkus.container-image.build=true -Dquarkus.jib.base-jvm-image=localhost:5000/jre:gzip
 
-```shell script
-./mvnw package -Dnative
+# fails with the error above while the image is built: zstd layers
+./mvnw clean verify -DskipITs=false -Dquarkus.container-image.build=true
+
+# works: zstd layers and zstd-jni as a dependency of the quarkus-maven-plugin
+./mvnw clean verify -DskipITs=false -Dquarkus.container-image.build=true -Pzstd-jni
 ```
 
-Or, if you don't have GraalVM installed, you can run the native executable build in a container using:
+With `-Dquarkus.container-image.push=true` the problem does not show: the base layers stay in the registry and Jib
+does not unpack them. It also does not show once the base layers are in the Jib cache, which is why the project
+uses `target/jib-base-image-layers-cache`.
 
-```shell script
-./mvnw package -Dnative -Dquarkus.native.container-build=true
-```
+## Observed with
 
-You can then execute your native executable with: `./target/quarkus-jib-zstd-reproducer-1.0.0-SNAPSHOT-runner`
-
-If you want to learn more about building native executables, please consult <https://quarkus.io/guides/maven-tooling>.
-
-## Related Guides
-
-- REST ([guide](https://quarkus.io/guides/rest)): Build RESTful web services and APIs using Jakarta REST (formerly JAX-RS)
-
-## Provided Code
-
-### REST
-
-Easily start your REST Web Services
-
-[Related guide section...](https://quarkus.io/guides/getting-started-reactive#reactive-jax-rs-resources)
+Quarkus 4.0.2.1 (`quarkus-container-image-jib`), Java 25, Docker Desktop on Windows 10.
